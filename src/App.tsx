@@ -50,7 +50,13 @@ function App() {
   const importInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
-    window.localStorage.setItem(WORKSPACE_STORAGE_KEY, serializeWorkspace(workspace))
+    try {
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY, serializeWorkspace(workspace))
+    } catch {
+      window.setTimeout(() => {
+        setNotice('Browser storage is unavailable. Download the JSON vault before leaving this page.')
+      }, 0)
+    }
   }, [workspace])
 
   const aiAssessments = useMemo(() => assessAiVendors(workspace.aiVendors), [workspace.aiVendors])
@@ -131,10 +137,16 @@ function App() {
   }
 
   async function copyPacket() {
-    await navigator.clipboard.writeText(markdown)
-    setCopied(true)
-    setNotice('Response packet copied to clipboard')
-    window.setTimeout(() => setCopied(false), 1800)
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
+      await navigator.clipboard.writeText(markdown)
+      setCopied(true)
+      setNotice('Response packet copied to clipboard')
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      downloadFile(markdown, filenameForWorkspace(workspace, 'md'), 'text/markdown')
+      setNotice('Clipboard unavailable. Markdown packet downloaded instead.')
+    }
   }
 
   function downloadWorkspace() {
@@ -151,6 +163,9 @@ function App() {
     const file = event.target.files?.[0]
     if (!file) return
     try {
+      if (file.size > 1_000_000) {
+        throw new Error('Import failed: workspace JSON must be under 1 MB for browser performance.')
+      }
       const raw = await file.text()
       const result = parseWorkspaceJson(raw)
       setWorkspace(result.workspace)
@@ -427,7 +442,7 @@ function downloadFile(content: string, filename: string, type: string) {
   document.body.append(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 function detectCategory(text: string) {

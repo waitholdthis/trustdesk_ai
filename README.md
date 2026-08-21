@@ -32,18 +32,24 @@ The current local app includes:
 - AI risk scoring for EU exposure, data sensitivity, customer impact, DPA status, human review, training opt-out, and evidence gaps
 - governance packet metrics for high/critical systems, EU-exposed systems, and missing controls
 - copy-to-clipboard markdown export
+- browser-persistent workspace vault with JSON export/import
+- clipboard-fallback markdown download when browser permissions block copy access
+- import safety rails for malformed, duplicate, oversized, or noisy workspace files
 - responsive cockpit UI
-- unit tests for domain classification, answer generation, and packet export
+- unit tests for domain classification, answer generation, packet export, AI governance, workspace import/export, and browser fallback behavior
 
 ## Architecture
 
 Current implementation is local-first React/TypeScript:
 
-- `src/App.tsx`: product UI, cockpit state, evidence-entry workflow, export action
+- `src/App.tsx`: product UI, cockpit state, evidence-entry workflow, export/import actions, clipboard/download fallbacks
 - `src/lib/trustEngine.ts`: deterministic parsing, classification, evidence ranking, answer drafting, packet export
 - `src/lib/trustEngine.test.ts`: regression coverage for the questionnaire engine
 - `src/lib/aiGovernance.ts`: AI vendor register, governance scoring, missing-control detection, executive packet metrics
 - `src/lib/aiGovernance.test.ts`: regression coverage for AI vendor governance scoring
+- `src/lib/workspace.ts`: local-first workspace serialization, import validation, dedupe, filename safety
+- `src/lib/workspace.test.ts`: regression coverage for portable workspace import/export
+- `src/App.test.tsx`: browser interaction coverage for persistence, export fallback, evidence, and AI-register flows
 - `src/App.css` + `src/index.css`: cinematic responsive interface
 
 Production architecture path:
@@ -77,8 +83,9 @@ npm run check
 
 ## Verification performed
 
-- `npm run check` passed: lint, Vitest, TypeScript build, Vite production build.
-- HTTP smoke test against `http://127.0.0.1:4177/` confirmed expected title, root div, and Vite app module.
+- `npm run check` passed: oxlint, 13 Vitest tests, TypeScript build, Vite production build.
+- `npm audit --audit-level=moderate --json` reported 0 vulnerabilities.
+- HTTP smoke test against `http://127.0.0.1:4190/` confirmed HTTP 200, expected title, root div, and Vite asset module.
 
 ## Next production sprint
 

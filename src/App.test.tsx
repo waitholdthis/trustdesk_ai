@@ -7,6 +7,7 @@ import { WORKSPACE_STORAGE_KEY } from './lib/workspace'
 describe('App product cockpit', () => {
   afterEach(() => {
     cleanup()
+    vi.restoreAllMocks()
   })
 
   beforeEach(() => {
@@ -18,6 +19,7 @@ describe('App product cockpit', () => {
     })
     URL.createObjectURL = vi.fn(() => 'blob:trustdesk')
     URL.revokeObjectURL = vi.fn()
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
   })
 
   it('persists a named local workspace and exports a response packet', async () => {
@@ -29,6 +31,20 @@ describe('App product cockpit', () => {
     expect(await screen.findByText(/Response packet copied to clipboard/i)).toBeTruthy()
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('TrustDesk AI Response Packet'))
     expect(window.localStorage.getItem(WORKSPACE_STORAGE_KEY)).toContain('Northwind Enterprise Review')
+  })
+
+  it('falls back to a markdown download when clipboard access is blocked', async () => {
+    Object.assign(navigator, {
+      clipboard: {
+        writeText: vi.fn().mockRejectedValue(new Error('denied')),
+      },
+    })
+
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: /copy response packet/i }))
+
+    expect(await screen.findByText(/Markdown packet downloaded instead/i)).toBeTruthy()
+    expect(URL.createObjectURL).toHaveBeenCalledWith(expect.any(Blob))
   })
 
   it('adds evidence and moves vendor-risk questionnaire answers from blocked to ready', () => {
