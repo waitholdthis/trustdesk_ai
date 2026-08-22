@@ -23,10 +23,11 @@ The current local app includes:
 
 - cinematic landing page and high-ticket positioning
 - live questionnaire textarea seeded with sample security questions
-- deterministic domain classifier for access control, encryption, incident response, AI governance, vendor risk, continuity, privacy, and SDLC
+- deterministic word-boundary domain classifier for access control, encryption, incident response, AI governance, vendor risk, continuity, privacy, and SDLC
 - evidence vault seeded with approved control examples
 - add-evidence workflow
-- answer generator with confidence, status, citations, and missing-proof warnings
+- evidence-grounded answer drafter that quotes the records it cites and never asserts a control the evidence does not support
+- per-answer evidence coverage, status, citations, and an explicit list of question terms the cited evidence does not address
 - executive packet builder
 - AI vendor governance register seeded with example AI systems
 - AI risk scoring for EU exposure, data sensitivity, customer impact, DPA status, human review, training opt-out, and evidence gaps
@@ -36,7 +37,21 @@ The current local app includes:
 - clipboard-fallback markdown download when browser permissions block copy access
 - import safety rails for malformed, duplicate, oversized, or noisy workspace files
 - responsive cockpit UI
-- unit tests for domain classification, answer generation, packet export, AI governance, workspace import/export, and browser fallback behavior
+- unit tests for domain classification, questionnaire parsing, answer grounding, packet export, AI governance, workspace import/export, and browser fallback behavior
+
+## How answers are drafted
+
+TrustDesk ranks approved evidence against each question, then drafts the answer **from** the evidence
+rather than concluding on its own:
+
+- The draft quotes the primary cited record and names its source and review date.
+- It never manufactures a "Yes" — term overlap is not proof that a control exists.
+- Every question term the cited evidence does not mention is listed back to the reviewer.
+- `coverage` is the share of question terms the citations actually address, not a confidence score.
+- An answer with no citation at all is `blocked`, and one whose citations all come from another
+  control area is flagged as such.
+
+Nothing here replaces human sign-off; the packet says so on its first line.
 
 ## Architecture
 
@@ -45,11 +60,12 @@ Current implementation is local-first React/TypeScript:
 - `src/App.tsx`: product UI, cockpit state, evidence-entry workflow, export/import actions, clipboard/download fallbacks
 - `src/lib/trustEngine.ts`: deterministic parsing, classification, evidence ranking, answer drafting, packet export
 - `src/lib/trustEngine.test.ts`: regression coverage for the questionnaire engine
-- `src/lib/aiGovernance.ts`: AI vendor register, governance scoring, missing-control detection, executive packet metrics
+- `src/lib/aiGovernance.ts`: AI vendor register, governance scoring, missing-control detection, executive packet metrics, register markdown export
 - `src/lib/aiGovernance.test.ts`: regression coverage for AI vendor governance scoring
 - `src/lib/workspace.ts`: local-first workspace serialization, import validation, dedupe, filename safety
 - `src/lib/workspace.test.ts`: regression coverage for portable workspace import/export
-- `src/App.test.tsx`: browser interaction coverage for persistence, export fallback, evidence, and AI-register flows
+- `src/App.test.tsx`: browser interaction coverage for persistence, export fallback, evidence, AI-register flows, and storage-failure recovery
+- `src/test/setup.ts`: Vitest jsdom setup and jest-dom matchers
 - `src/App.css` + `src/index.css`: cinematic responsive interface
 
 Production architecture path:
@@ -62,6 +78,35 @@ Production architecture path:
 6. Integrations: Google Drive, Notion/Confluence, Slack, Salesforce/HubSpot, Vanta/Drata/Secureframe evidence exports.
 7. Billing: Stripe paid pilots, annual subscriptions, implementation services.
 8. Security: SSO/SAML, audit log, signed packet exports, data retention controls.
+
+## Deployment
+
+The app is a static, client-only bundle: no backend, no network calls, no environment variables.
+It is configured for Vercel in `vercel.json`.
+
+**Recommended — connect the repo:** import the repository at vercel.com/new. Vercel detects Vite,
+runs `npm ci && npm run build`, and publishes `dist/`. Every push then deploys, and
+`.github/workflows/ci.yml` gates it on lint, tests, and a strict TypeScript build.
+
+**Or deploy from the CLI:**
+
+```bash
+npm i -g vercel
+vercel        # preview deploy
+vercel --prod # production deploy
+```
+
+`vercel.json` sets a strict Content-Security-Policy (`default-src 'self'`, no `unsafe-inline`,
+no `unsafe-eval`), HSTS, `X-Frame-Options: DENY`, `nosniff`, a locked-down `Permissions-Policy`,
+cross-origin isolation headers, immutable caching for hashed assets, and revalidation for
+`index.html`. The build emits no inline scripts or styles and calls no external origin, so the
+policy needs no exceptions.
+
+After the first deploy:
+
+1. Confirm the download and import buttons work in a real browser (CSP is only enforced there).
+2. Add `og:url` and an `og:image` to `index.html` now that the domain exists — link previews
+   currently render without an image.
 
 ## 30-day commercial plan
 
@@ -83,9 +128,11 @@ npm run check
 
 ## Verification performed
 
-- `npm run check` passed: oxlint, 13 Vitest tests, TypeScript build, Vite production build.
+- `npm run check` passed: oxlint, 68 Vitest tests, strict TypeScript build, Vite production build.
 - `npm audit --audit-level=moderate --json` reported 0 vulnerabilities.
 - HTTP smoke test against `http://127.0.0.1:4190/` confirmed HTTP 200, expected title, root div, and Vite asset module.
+- Production `dist/` served locally with `vercel.json` headers applied: every security header present, hashed assets returned `immutable` caching, `index.html` returned `must-revalidate`, favicon and `robots.txt` resolved, and unknown paths returned 404.
+- `.github/workflows/ci.yml` runs `npm run check` plus `npm audit` on every push and pull request.
 
 ## Next production sprint
 

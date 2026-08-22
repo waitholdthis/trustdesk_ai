@@ -395,10 +395,32 @@ select option {
 }
 
 .evidence-library {
+  margin-top: 18px;
+}
+
+.library-heading {
+  color: var(--gold);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-size: 0.82rem;
+  font-weight: 800;
+  margin: 0 0 10px;
+}
+
+/* Every record stays reachable; the list scrolls instead of being truncated. */
+.evidence-scroll {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
-  margin-top: 18px;
+  max-height: 340px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.empty-state {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
 }
 
 .mini-card {
@@ -478,6 +500,17 @@ select option {
   color: var(--red);
   border-color: rgba(255, 106, 135, 0.34);
   background: rgba(255, 106, 135, 0.08);
+}
+
+.citation-row .unsupported {
+  color: var(--gold);
+  border-color: rgba(255, 211, 106, 0.34);
+  background: rgba(255, 211, 106, 0.08);
+}
+
+.notice.warning {
+  color: var(--gold);
+  font-weight: 700;
 }
 
 .plan-grid {
@@ -595,7 +628,7 @@ select option {
 }
 
 @media (max-width: 1180px) {
-  .evidence-library,
+  .evidence-scroll,
   .plan-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -608,7 +641,7 @@ select option {
   .governance-grid,
   .vault-grid,
   .plan-grid,
-  .evidence-library,
+  .evidence-scroll,
   .form-grid {
     grid-template-columns: 1fr;
   }

@@ -1,5 +1,5 @@
 import { seedAiVendors, type AiVendor } from './aiGovernance'
-import { sampleQuestionnaire, seedEvidence, type Evidence } from './trustEngine'
+import { GENERAL_DOMAIN, sampleQuestionnaire, seedEvidence, type Evidence } from './trustEngine'
 
 export const WORKSPACE_VERSION = 1
 export const WORKSPACE_STORAGE_KEY = 'trustdesk-ai-workspace-v1'
@@ -28,7 +28,7 @@ export function createDefaultWorkspace(now = new Date()): TrustDeskWorkspace {
     workspaceName: 'Acme Enterprise Security Review',
     questionnaire: sampleQuestionnaire,
     evidence: seedEvidence(),
-    aiVendors: seedAiVendors,
+    aiVendors: seedAiVendors(),
     updatedAt: now.toISOString(),
   }
 }
@@ -58,40 +58,83 @@ export function parseWorkspaceJson(rawJson: string, now = new Date()): ImportRes
   }
 
   const warnings: string[] = []
+  checkVersion(parsed.version, warnings)
+
   const workspaceName = coerceText(parsed.workspaceName, 'Imported TrustDesk Workspace', 96, warnings, 'workspaceName')
   const questionnaire = coerceText(parsed.questionnaire, sampleQuestionnaire, MAX_TEXT_LENGTH, warnings, 'questionnaire')
-  const evidence = dedupeEvidence(coerceEvidenceArray(parsed.evidence, warnings), warnings).slice(0, MAX_EVIDENCE)
-  const aiVendors = dedupeVendors(coerceVendorArray(parsed.aiVendors, warnings), warnings).slice(0, MAX_VENDORS)
 
-  if (!Array.isArray(parsed.evidence)) warnings.push('No evidence array found; seeded starter evidence was used.')
-  if (!Array.isArray(parsed.aiVendors)) warnings.push('No AI vendor array found; seeded starter AI register was used.')
-  if (evidence.length === MAX_EVIDENCE) warnings.push(`Evidence was capped at ${MAX_EVIDENCE} records for browser performance.`)
-  if (aiVendors.length === MAX_VENDORS) warnings.push(`AI register was capped at ${MAX_VENDORS} systems for browser performance.`)
+  // An absent array means "seed the starter data"; an empty array means the operator deliberately
+  // cleared the library, and must stay empty across a reload.
+  const importedEvidence = coerceEvidenceArray(parsed.evidence, warnings)
+  if (importedEvidence === undefined) warnings.push('No evidence array found; seeded starter evidence was used.')
+  const evidence = capRecords(
+    importedEvidence === undefined ? seedEvidence() : dedupeEvidence(importedEvidence, warnings),
+    MAX_EVIDENCE,
+    `Evidence was capped at ${MAX_EVIDENCE} records for browser performance.`,
+    warnings,
+  )
+
+  const importedVendors = coerceVendorArray(parsed.aiVendors, warnings)
+  if (importedVendors === undefined) warnings.push('No AI vendor array found; seeded starter AI register was used.')
+  const aiVendors = capRecords(
+    importedVendors === undefined ? seedAiVendors() : dedupeVendors(importedVendors, warnings),
+    MAX_VENDORS,
+    `AI register was capped at ${MAX_VENDORS} systems for browser performance.`,
+    warnings,
+  )
 
   return {
     workspace: {
       version: WORKSPACE_VERSION,
       workspaceName,
       questionnaire,
-      evidence: evidence.length ? evidence : seedEvidence(),
-      aiVendors: aiVendors.length ? aiVendors : seedAiVendors,
-      updatedAt: now.toISOString(),
+      evidence,
+      aiVendors,
+      // Preserved from the file so "last saved" reports when the vault was really saved.
+      updatedAt: coerceTimestamp(parsed.updatedAt, now),
     },
     warnings,
   }
 }
 
 export function filenameForWorkspace(workspace: TrustDeskWorkspace, extension: 'json' | 'md'): string {
-  const slug = workspace.workspaceName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 54) || 'trustdesk-workspace'
+  const slug =
+    workspace.workspaceName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 54)
+      .replace(/-+$/, '') || 'trustdesk-workspace'
   return `${slug}-trustdesk-packet.${extension}`
 }
 
-function coerceEvidenceArray(value: unknown, warnings: string[]): Evidence[] {
-  if (!Array.isArray(value)) return seedEvidence()
+function checkVersion(value: unknown, warnings: string[]): void {
+  if (value === undefined || value === null) {
+    warnings.push('Workspace file has no version field; it was read as version 1.')
+    return
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    warnings.push('Workspace version was unreadable; the file was read as version 1.')
+    return
+  }
+  if (value > WORKSPACE_VERSION) {
+    throw new Error(
+      `Import failed: this vault was saved by a newer TrustDesk (v${value}). Update TrustDesk, or export the vault again from the version that created it.`,
+    )
+  }
+  if (value < WORKSPACE_VERSION) {
+    warnings.push(`Workspace was upgraded from v${value} to v${WORKSPACE_VERSION}.`)
+  }
+}
+
+function capRecords<T>(records: T[], max: number, message: string, warnings: string[]): T[] {
+  if (records.length <= max) return records
+  warnings.push(message)
+  return records.slice(0, max)
+}
+
+function coerceEvidenceArray(value: unknown, warnings: string[]): Evidence[] | undefined {
+  if (!Array.isArray(value)) return undefined
   return value.flatMap((entry, index) => {
     if (!isRecord(entry)) {
       warnings.push(`Skipped evidence row ${index + 1}: not an object.`)
@@ -108,7 +151,7 @@ function coerceEvidenceArray(value: unknown, warnings: string[]): Evidence[] {
         id: coerceText(entry.id, `ev-import-${index + 1}`, 80, warnings, `evidence[${index}].id`),
         title,
         source: coerceText(entry.source, 'Imported evidence', 120, warnings, `evidence[${index}].source`),
-        category: coerceText(entry.category, 'General Security', 80, warnings, `evidence[${index}].category`),
+        category: coerceText(entry.category, GENERAL_DOMAIN, 80, warnings, `evidence[${index}].category`),
         owner: coerceText(entry.owner, 'Security', 80, warnings, `evidence[${index}].owner`),
         reviewedAt: coerceDate(entry.reviewedAt),
         body,
@@ -117,8 +160,8 @@ function coerceEvidenceArray(value: unknown, warnings: string[]): Evidence[] {
   })
 }
 
-function coerceVendorArray(value: unknown, warnings: string[]): AiVendor[] {
-  if (!Array.isArray(value)) return seedAiVendors
+function coerceVendorArray(value: unknown, warnings: string[]): AiVendor[] | undefined {
+  if (!Array.isArray(value)) return undefined
   return value.flatMap((entry, index) => {
     if (!isRecord(entry)) {
       warnings.push(`Skipped AI system row ${index + 1}: not an object.`)
@@ -143,7 +186,7 @@ function coerceVendorArray(value: unknown, warnings: string[]): AiVendor[] {
         humanReview: Boolean(entry.humanReview),
         trainingOptOut: Boolean(entry.trainingOptOut),
         evidenceIds: Array.isArray(entry.evidenceIds)
-          ? entry.evidenceIds.map(String).filter(Boolean).slice(0, 12)
+          ? entry.evidenceIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 12)
           : [],
       },
     ]
@@ -179,6 +222,7 @@ function dedupeVendors(vendors: AiVendor[], warnings: string[]): AiVendor[] {
 function coerceText(value: unknown, fallback: string, maxLength: number, warnings: string[], label: string): string {
   if (typeof value !== 'string') return fallback
   const trimmed = value.trim()
+  if (!trimmed) return fallback
   if (trimmed.length <= maxLength) return trimmed
   warnings.push(`${label} was trimmed to ${maxLength} characters.`)
   return trimmed.slice(0, maxLength)
@@ -187,6 +231,14 @@ function coerceText(value: unknown, fallback: string, maxLength: number, warning
 function coerceDate(value: unknown): string {
   if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value
   return new Date().toISOString().slice(0, 10)
+}
+
+function coerceTimestamp(value: unknown, now: Date): string {
+  if (typeof value === 'string') {
+    const parsed = new Date(value)
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString()
+  }
+  return now.toISOString()
 }
 
 function coerceSensitivity(value: unknown): AiVendor['dataSensitivity'] {

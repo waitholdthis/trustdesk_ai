@@ -20,7 +20,7 @@ export type AiVendorAssessment = AiVendor & {
   nextAction: string
 }
 
-export const seedAiVendors: AiVendor[] = [
+const defaultAiVendors: AiVendor[] = [
   {
     id: 'ai-001',
     name: 'Support Copilot',
@@ -62,6 +62,11 @@ export const seedAiVendors: AiVendor[] = [
   },
 ]
 
+/** Returns a fresh copy so seeded records can never be mutated across workspaces. */
+export function seedAiVendors(): AiVendor[] {
+  return defaultAiVendors.map((vendor) => ({ ...vendor, evidenceIds: [...vendor.evidenceIds] }))
+}
+
 export function assessAiVendors(vendors: AiVendor[]): AiVendorAssessment[] {
   return vendors.map((vendor) => {
     const missingControls: string[] = []
@@ -91,8 +96,9 @@ export function assessAiVendors(vendors: AiVendor[]): AiVendorAssessment[] {
     const clamped = Math.min(100, riskScore)
     const riskBand = clamped >= 80 ? 'Critical' : clamped >= 62 ? 'High' : clamped >= 38 ? 'Moderate' : 'Low'
     const obligations = buildObligations(vendor)
-    const nextAction = missingControls.length
-      ? `Block external reliance until ${missingControls[0].toLowerCase()} is attached.`
+    const [firstGap] = missingControls
+    const nextAction = firstGap
+      ? `Block external reliance until ${firstGap.toLowerCase()} is attached.`
       : riskBand === 'Low'
         ? 'Approve for standard monitoring and quarterly evidence review.'
         : 'Approve with named owner, quarterly review, and customer-facing AI trust-center note.'
@@ -117,6 +123,44 @@ export function buildGovernancePacket(assessments: AiVendorAssessment[]) {
     ? Math.round(assessments.reduce((sum, assessment) => sum + assessment.riskScore, 0) / assessments.length)
     : 0
   return { total: assessments.length, critical, high, missingControls, euExposed, averageRisk }
+}
+
+export function exportGovernanceMarkdown(assessments: AiVendorAssessment[]): string {
+  const packet = buildGovernancePacket(assessments)
+  const header = [
+    '## AI Governance Register',
+    '',
+    `AI systems: ${packet.total}`,
+    `Average risk: ${packet.averageRisk}`,
+    `EU-exposed systems: ${packet.euExposed}`,
+    `High/Critical systems: ${packet.high + packet.critical}`,
+    `Missing controls: ${packet.missingControls}`,
+  ].join('\n')
+
+  if (!assessments.length) {
+    return `${header}\n\nNo AI systems are registered yet.\n`
+  }
+
+  const body = assessments
+    .map((vendor) => {
+      const sections = [
+        `### ${vendor.name}`,
+        `Owner: ${vendor.owner}`,
+        `Risk: ${vendor.riskBand} (${vendor.riskScore})`,
+        `Use case: ${vendor.useCase}`,
+        `Next action: ${vendor.nextAction}`,
+        '',
+        'Obligations:',
+        vendor.obligations.map((obligation) => `- ${obligation}`).join('\n'),
+      ]
+      if (vendor.missingControls.length) {
+        sections.push('', 'Missing controls:', vendor.missingControls.map((control) => `- ${control}`).join('\n'))
+      }
+      return sections.join('\n')
+    })
+    .join('\n\n')
+
+  return `${header}\n\n${body}\n`
 }
 
 function buildObligations(vendor: AiVendor): string[] {

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import './App.css'
-import { assessAiVendors, buildGovernancePacket, type AiVendor } from './lib/aiGovernance'
+import { assessAiVendors, buildGovernancePacket, exportGovernanceMarkdown, type AiVendor } from './lib/aiGovernance'
 import {
   answerQuestionnaire,
   buildExecutivePacket,
+  classifyDomain,
   exportMarkdown,
   type Evidence,
 } from './lib/trustEngine'
@@ -29,6 +30,8 @@ type VendorForm = {
   trainingOptOut: boolean
 }
 
+type WorkspacePatch = Partial<Omit<TrustDeskWorkspace, 'version' | 'updatedAt'>>
+
 const emptyVendorForm: VendorForm = {
   name: '',
   owner: 'AI Governance',
@@ -41,68 +44,96 @@ const emptyVendorForm: VendorForm = {
   trainingOptOut: false,
 }
 
+const MAX_IMPORT_BYTES = 1_000_000
+/** Keystrokes are cheap; re-serializing the whole vault is not. */
+const PERSIST_DEBOUNCE_MS = 300
+const COPIED_RESET_MS = 1800
+const STORAGE_BLOCKED_MESSAGE = 'Browser storage is unavailable. Download the JSON vault before leaving this page.'
+
 function App() {
-  const [workspace, setWorkspace] = useState<TrustDeskWorkspace>(() => loadInitialWorkspace())
+  const [initial] = useState(loadInitialWorkspace)
+  const [workspace, setWorkspace] = useState<TrustDeskWorkspace>(initial.workspace)
   const [newEvidence, setNewEvidence] = useState('')
   const [vendorForm, setVendorForm] = useState<VendorForm>(emptyVendorForm)
-  const [notice, setNotice] = useState('Workspace ready')
+  const [notice, setNotice] = useState(initial.notice)
+  const [storageBlocked, setStorageBlocked] = useState(initial.storageBlocked)
   const [copied, setCopied] = useState(false)
   const importInputRef = useRef<HTMLInputElement | null>(null)
+  const workspaceRef = useRef(workspace)
+  const copiedTimerRef = useRef<number | undefined>(undefined)
+
+  const persist = useCallback((value: TrustDeskWorkspace) => {
+    try {
+      window.localStorage.setItem(WORKSPACE_STORAGE_KEY, serializeWorkspace(value))
+      setStorageBlocked(false)
+    } catch {
+      setStorageBlocked(true)
+    }
+  }, [])
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(WORKSPACE_STORAGE_KEY, serializeWorkspace(workspace))
-    } catch {
-      window.setTimeout(() => {
-        setNotice('Browser storage is unavailable. Download the JSON vault before leaving this page.')
-      }, 0)
+    workspaceRef.current = workspace
+    const timer = window.setTimeout(() => persist(workspace), PERSIST_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [workspace, persist])
+
+  // Deps are stable, so the cleanup only runs on unmount — the debounced write is flushed there
+  // and when the tab is hidden, so a fast close cannot lose the last edit.
+  useEffect(() => {
+    const flush = () => persist(workspaceRef.current)
+    window.addEventListener('pagehide', flush)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      flush()
     }
-  }, [workspace])
+  }, [persist])
+
+  useEffect(() => () => window.clearTimeout(copiedTimerRef.current), [])
 
   const aiAssessments = useMemo(() => assessAiVendors(workspace.aiVendors), [workspace.aiVendors])
   const governancePacket = useMemo(() => buildGovernancePacket(aiAssessments), [aiAssessments])
-  const answers = useMemo(() => answerQuestionnaire(workspace.questionnaire, workspace.evidence), [workspace.questionnaire, workspace.evidence])
+  const answers = useMemo(
+    () => answerQuestionnaire(workspace.questionnaire, workspace.evidence),
+    [workspace.questionnaire, workspace.evidence],
+  )
   const packet = useMemo(() => buildExecutivePacket(answers), [answers])
   const markdown = useMemo(
-    () => `${exportMarkdown(answers)}\n\n## AI Governance Register\nAverage risk: ${governancePacket.averageRisk}\nHigh/Critical systems: ${governancePacket.high + governancePacket.critical}\nMissing controls: ${governancePacket.missingControls}\n\n${aiAssessments
-      .map(
-        (vendor) =>
-          `### ${vendor.name}\nOwner: ${vendor.owner}\nRisk: ${vendor.riskBand} (${vendor.riskScore})\nUse case: ${vendor.useCase}\nNext action: ${vendor.nextAction}`,
-      )
-      .join('\n\n')}\n`,
-    [aiAssessments, answers, governancePacket],
+    () => `${exportMarkdown(answers)}\n${exportGovernanceMarkdown(aiAssessments)}`,
+    [aiAssessments, answers],
   )
 
-  function updateWorkspace(patch: Partial<Omit<TrustDeskWorkspace, 'version' | 'updatedAt'>>) {
-    setWorkspace((current) =>
-      touchWorkspace({
+  const updateWorkspace = useCallback((update: (current: TrustDeskWorkspace) => WorkspacePatch) => {
+    setWorkspace((current) => {
+      const patch = update(current)
+      return touchWorkspace({
         workspaceName: patch.workspaceName ?? current.workspaceName,
         questionnaire: patch.questionnaire ?? current.questionnaire,
         evidence: patch.evidence ?? current.evidence,
         aiVendors: patch.aiVendors ?? current.aiVendors,
-      }),
-    )
-  }
+      })
+    })
+  }, [])
 
   function addEvidence() {
     const body = newEvidence.trim()
     if (!body) return
+    const firstLine = body.split('\n')[0] ?? body
     const evidenceCard: Evidence = {
       id: `ev-custom-${Date.now()}`,
-      title: body.split('\n')[0].slice(0, 64) || 'Custom evidence',
+      title: firstLine.slice(0, 64) || 'Custom evidence',
       source: 'Uploaded note',
-      category: detectCategory(body),
+      category: classifyDomain(body),
       owner: 'Revenue / Security',
       reviewedAt: new Date().toISOString().slice(0, 10),
       body,
     }
-    updateWorkspace({ evidence: [evidenceCard, ...workspace.evidence] })
+    updateWorkspace((current) => ({ evidence: [evidenceCard, ...current.evidence] }))
     setNewEvidence('')
     setNotice(`Attached evidence: ${evidenceCard.title}`)
   }
 
   function removeEvidence(id: string) {
-    updateWorkspace({ evidence: workspace.evidence.filter((entry) => entry.id !== id) })
+    updateWorkspace((current) => ({ evidence: current.evidence.filter((entry) => entry.id !== id) }))
     setNotice('Evidence removed from this local workspace')
   }
 
@@ -113,26 +144,33 @@ function App() {
       setNotice('AI system name and use case are required')
       return
     }
-    const vendor: AiVendor = {
-      id: `ai-custom-${Date.now()}`,
-      name,
-      owner: vendorForm.owner.trim() || 'AI Governance',
-      useCase,
-      dataSensitivity: vendorForm.dataSensitivity,
-      euExposure: vendorForm.euExposure,
-      customerImpact: vendorForm.customerImpact,
-      hasDpa: vendorForm.hasDpa,
-      humanReview: vendorForm.humanReview,
-      trainingOptOut: vendorForm.trainingOptOut,
-      evidenceIds: workspace.evidence.filter((entry) => entry.category === 'AI Governance').slice(0, 3).map((entry) => entry.id),
-    }
-    updateWorkspace({ aiVendors: [vendor, ...workspace.aiVendors] })
+    updateWorkspace((current) => ({
+      aiVendors: [
+        {
+          id: `ai-custom-${Date.now()}`,
+          name,
+          owner: vendorForm.owner.trim() || 'AI Governance',
+          useCase,
+          dataSensitivity: vendorForm.dataSensitivity,
+          euExposure: vendorForm.euExposure,
+          customerImpact: vendorForm.customerImpact,
+          hasDpa: vendorForm.hasDpa,
+          humanReview: vendorForm.humanReview,
+          trainingOptOut: vendorForm.trainingOptOut,
+          evidenceIds: current.evidence
+            .filter((entry) => entry.category === 'AI Governance')
+            .slice(0, 3)
+            .map((entry) => entry.id),
+        },
+        ...current.aiVendors,
+      ],
+    }))
     setVendorForm(emptyVendorForm)
-    setNotice(`Added AI system: ${vendor.name}`)
+    setNotice(`Added AI system: ${name}`)
   }
 
   function removeVendor(id: string) {
-    updateWorkspace({ aiVendors: workspace.aiVendors.filter((vendor) => vendor.id !== id) })
+    updateWorkspace((current) => ({ aiVendors: current.aiVendors.filter((vendor) => vendor.id !== id) }))
     setNotice('AI system removed from register')
   }
 
@@ -142,7 +180,8 @@ function App() {
       await navigator.clipboard.writeText(markdown)
       setCopied(true)
       setNotice('Response packet copied to clipboard')
-      window.setTimeout(() => setCopied(false), 1800)
+      window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = window.setTimeout(() => setCopied(false), COPIED_RESET_MS)
     } catch {
       downloadFile(markdown, filenameForWorkspace(workspace, 'md'), 'text/markdown')
       setNotice('Clipboard unavailable. Markdown packet downloaded instead.')
@@ -163,13 +202,16 @@ function App() {
     const file = event.target.files?.[0]
     if (!file) return
     try {
-      if (file.size > 1_000_000) {
+      if (file.size > MAX_IMPORT_BYTES) {
         throw new Error('Import failed: workspace JSON must be under 1 MB for browser performance.')
       }
-      const raw = await file.text()
-      const result = parseWorkspaceJson(raw)
+      const result = parseWorkspaceJson(await file.text())
       setWorkspace(result.workspace)
-      setNotice(result.warnings.length ? `Imported with ${result.warnings.length} warning(s): ${result.warnings[0]}` : 'Workspace imported successfully')
+      setNotice(
+        result.warnings.length
+          ? `Imported with ${result.warnings.length} warning(s): ${result.warnings[0]}`
+          : 'Workspace imported successfully',
+      )
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Workspace import failed')
     } finally {
@@ -193,8 +235,8 @@ function App() {
             <h1>Win enterprise deals before the security questionnaire kills momentum.</h1>
             <p className="lede">
               Paste any vendor security questionnaire. TrustDesk maps every question to approved evidence,
-              drafts buyer-safe answers, exposes missing proof, scores AI vendor risk, and exports a response
-              packet your sales and security teams can ship today.
+              drafts cited answers, shows exactly what the evidence does not cover, scores AI vendor risk,
+              and exports a response packet your reviewers can sign off today.
             </p>
             <div className="cta-row">
               <a href="#workspace" className="primary">Run the live cockpit</a>
@@ -226,7 +268,7 @@ function App() {
           <span>Production leap</span>
           <h2>Portable local workspace vault</h2>
           <p>
-            TrustDesk now saves locally in the browser, imports/exports a validated JSON vault, and produces a
+            TrustDesk saves locally in the browser, imports/exports a validated JSON vault, and produces a
             markdown packet. No backend required to run a real pilot, no sensitive evidence sent to a server.
           </p>
         </div>
@@ -236,7 +278,10 @@ function App() {
             <input
               id="workspace-name"
               value={workspace.workspaceName}
-              onChange={(event) => updateWorkspace({ workspaceName: event.target.value })}
+              onChange={(event) => {
+                const workspaceName = event.target.value
+                updateWorkspace(() => ({ workspaceName }))
+              }}
               aria-label="Workspace name"
             />
             <div className="vault-actions">
@@ -247,6 +292,7 @@ function App() {
             </div>
             <input ref={importInputRef} type="file" accept="application/json,.json" hidden onChange={importWorkspace} />
             <p className="notice" role="status">{notice}</p>
+            {storageBlocked && <p className="notice warning" role="alert">{STORAGE_BLOCKED_MESSAGE}</p>}
           </div>
           <div className="panel vault-stats">
             <div><strong>{workspace.evidence.length}</strong><span>evidence records</span></div>
@@ -261,7 +307,10 @@ function App() {
         <div className="section-heading">
           <span>Working MVP</span>
           <h2>Security questionnaire response cockpit</h2>
-          <p>Local-first now. Backend-ready next. No fake login wall, no dummy workflow.</p>
+          <p>
+            Every draft quotes the evidence it cites and names what that evidence does not cover. TrustDesk
+            never asserts a control you cannot prove.
+          </p>
         </div>
 
         <div className="cockpit-grid">
@@ -270,7 +319,10 @@ function App() {
             <textarea
               id="questionnaire"
               value={workspace.questionnaire}
-              onChange={(event) => updateWorkspace({ questionnaire: event.target.value })}
+              onChange={(event) => {
+                const questionnaire = event.target.value
+                updateWorkspace(() => ({ questionnaire }))
+              }}
               aria-label="Questionnaire input"
             />
             <div className="evidence-box">
@@ -288,12 +340,12 @@ function App() {
 
           <div className="panel score-panel">
             <div className="score-ring">
-              <span>{packet.avgConfidence}%</span>
-              <small>avg confidence</small>
+              <span>{packet.avgCoverage}%</span>
+              <small>avg evidence coverage</small>
             </div>
             <div className="metrics">
               <div><strong>{answers.length}</strong><span>questions parsed</span></div>
-              <div><strong>{packet.ready}</strong><span>ready answers</span></div>
+              <div><strong>{packet.ready}</strong><span>ready for sign-off</span></div>
               <div><strong>{packet.blocked}</strong><span>blocked by proof</span></div>
               <div><strong>{workspace.evidence.length}</strong><span>evidence cards</span></div>
             </div>
@@ -302,12 +354,18 @@ function App() {
         </div>
 
         <div className="evidence-library" aria-label="Evidence library">
-          {workspace.evidence.slice(0, 8).map((entry) => (
-            <article className="mini-card" key={entry.id}>
-              <div><strong>{entry.title}</strong><span>{entry.category} · {entry.source}</span></div>
-              <button type="button" className="ghost-button" onClick={() => removeEvidence(entry.id)}>Remove</button>
-            </article>
-          ))}
+          <h3 className="library-heading">Evidence library ({workspace.evidence.length})</h3>
+          <div className="evidence-scroll">
+            {workspace.evidence.length === 0 && (
+              <p className="empty-state">No evidence attached. Every answer will be blocked until you add approved proof.</p>
+            )}
+            {workspace.evidence.map((entry) => (
+              <article className="mini-card" key={entry.id}>
+                <div><strong>{entry.title}</strong><span>{entry.category} · {entry.source}</span></div>
+                <button type="button" className="ghost-button" onClick={() => removeEvidence(entry.id)}>Remove</button>
+              </article>
+            ))}
+          </div>
         </div>
 
         <div className="answer-list">
@@ -315,13 +373,16 @@ function App() {
             <article className={`answer ${answer.status}`} key={answer.id}>
               <div className="answer-topline">
                 <span>{answer.domain}</span>
-                <strong>{answer.confidence}% · {answer.status}</strong>
+                <strong>{answer.coverage}% covered · {answer.status}</strong>
               </div>
               <h3>{answer.question}</h3>
               <p>{answer.answer}</p>
               <div className="citation-row">
                 {answer.citations.map((citation) => (
                   <span key={citation.id}>{citation.title}</span>
+                ))}
+                {answer.unsupported.map((term) => (
+                  <span className="unsupported" key={term}>not in evidence: {term}</span>
                 ))}
                 {answer.missing.map((missing) => (
                   <span className="missing" key={missing}>{missing}</span>
@@ -423,14 +484,41 @@ function App() {
   )
 }
 
-function loadInitialWorkspace(): TrustDeskWorkspace {
+type InitialWorkspace = {
+  workspace: TrustDeskWorkspace
+  notice: string
+  storageBlocked: boolean
+}
+
+/**
+ * Never throws: a browser that blocks storage entirely must still boot the app. The unreadable
+ * entry is deliberately left in place rather than deleted — the next successful save replaces it.
+ */
+function loadInitialWorkspace(): InitialWorkspace {
+  let stored: string | null = null
   try {
-    const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY)
-    if (stored) return parseWorkspaceJson(stored).workspace
+    stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY)
   } catch {
-    window.localStorage.removeItem(WORKSPACE_STORAGE_KEY)
+    return { workspace: createDefaultWorkspace(), notice: STORAGE_BLOCKED_MESSAGE, storageBlocked: true }
   }
-  return createDefaultWorkspace()
+
+  if (!stored) {
+    return { workspace: createDefaultWorkspace(), notice: 'Workspace ready', storageBlocked: false }
+  }
+
+  try {
+    const { workspace, warnings } = parseWorkspaceJson(stored)
+    return {
+      workspace,
+      notice: warnings.length
+        ? `Restored saved workspace with ${warnings.length} warning(s): ${warnings[0]}`
+        : 'Restored your saved workspace',
+      storageBlocked: false,
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Saved workspace could not be read.'
+    return { workspace: createDefaultWorkspace(), notice: `${reason} Starting from the demo workspace.`, storageBlocked: false }
+  }
 }
 
 function downloadFile(content: string, filename: string, type: string) {
@@ -442,18 +530,8 @@ function downloadFile(content: string, filename: string, type: string) {
   document.body.append(link)
   link.click()
   link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 0)
-}
-
-function detectCategory(text: string) {
-  const lower = text.toLowerCase()
-  if (lower.includes('subprocessor') || lower.includes('vendor')) return 'Vendor Risk'
-  if (lower.includes('ai') || lower.includes('model')) return 'AI Governance'
-  if (lower.includes('backup') || lower.includes('restore')) return 'Business Continuity'
-  if (lower.includes('encrypt') || lower.includes('tls')) return 'Encryption'
-  if (lower.includes('incident') || lower.includes('breach')) return 'Incident Response'
-  if (lower.includes('mfa') || lower.includes('access')) return 'Access Control'
-  return 'General Security'
+  // Revoking immediately cancels the download in some browsers; give it a beat to start.
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
 export default App

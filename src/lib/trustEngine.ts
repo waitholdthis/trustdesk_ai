@@ -19,11 +19,26 @@ export type Answer = {
   question: string
   domain: string
   answer: string
-  confidence: number
+  /** Share of the question's meaningful terms that the cited evidence actually mentions (0-100). */
+  coverage: number
   status: 'ready' | 'review' | 'blocked'
   citations: Evidence[]
   missing: string[]
+  /** Question terms no cited evidence mentions. These are what a reviewer must confirm. */
+  unsupported: string[]
 }
+
+export const GENERAL_DOMAIN = 'General Security'
+export const MAX_CITATIONS = 3
+/** Coverage at or above this is queued for reviewer sign-off rather than further research. */
+export const READY_COVERAGE = 60
+
+const DOMAIN_BOOST = 3
+const EXCERPT_LENGTH = 220
+const MIN_TERM_LENGTH = 2
+const MIN_STEM_LENGTH = 3
+/** Evidence outside the question's domain must match more than one term to be worth citing. */
+const MIN_OFF_DOMAIN_MATCHES = 2
 
 const domainKeywords: Record<string, string[]> = {
   'Access Control': ['access', 'mfa', 'password', 'identity', 'sso', 'least privilege', 'privilege', 'admin'],
@@ -35,6 +50,13 @@ const domainKeywords: Record<string, string[]> = {
   'Vendor Risk': ['vendor', 'subprocessor', 'supplier', 'third party', 'dpa', 'soc 2'],
   'Secure SDLC': ['code', 'sdlc', 'scan', 'vulnerability', 'pen test', 'dependency', 'change management'],
 }
+
+// Keywords match on word boundaries so "ai" no longer fires on "email"/"maintain" and "code" no
+// longer fires on "encode". The optional plural keeps "dpa" matching "DPAs".
+const domainMatchers = Object.entries(domainKeywords).map(([domain, keywords]) => ({
+  domain,
+  patterns: keywords.map((keyword) => new RegExp(`\\b${escapeRegExp(keyword)}(?:e?s)?\\b`, 'i')),
+}))
 
 const defaultEvidence: Evidence[] = [
   {
@@ -91,99 +113,287 @@ Do you use AI systems, and how are AI outputs governed before customer impact?
 How often do you test backup restoration?
 Do you maintain a list of subprocessors and vendor risk reviews?`
 
+/** Returns a fresh copy so seeded records can never be mutated across workspaces. */
 export function seedEvidence(): Evidence[] {
-  return defaultEvidence
+  return defaultEvidence.map((entry) => ({ ...entry }))
 }
 
 export function parseQuestionnaire(input: string): QuestionnaireItem[] {
-  return input
-    .split(/\n|\r|\?|•|- /)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((question, index) => ({
-      id: `q-${index + 1}`,
-      question: question.endsWith('?') ? question : `${question}?`,
-      domain: classifyDomain(question),
-    }))
+  const questions: string[] = []
+  for (const line of input.split(/\r?\n/)) {
+    for (const fragment of splitLineIntoQuestions(line)) {
+      const question = normalizeQuestion(fragment)
+      if (question) questions.push(question)
+    }
+  }
+  return questions.map((question, index) => ({
+    id: `q-${index + 1}`,
+    question,
+    domain: classifyDomain(question),
+  }))
 }
 
-export function classifyDomain(question: string): string {
-  const q = question.toLowerCase()
-  let best = { domain: 'General Security', score: 0 }
-  for (const [domain, keywords] of Object.entries(domainKeywords)) {
-    const score = keywords.reduce((acc, keyword) => acc + (q.includes(keyword) ? 1 : 0), 0)
-    if (score > best.score) best = { domain, score }
+export function classifyDomain(text: string): string {
+  let bestDomain = GENERAL_DOMAIN
+  let bestScore = 0
+  for (const { domain, patterns } of domainMatchers) {
+    let score = 0
+    for (const pattern of patterns) {
+      if (pattern.test(text)) score += 1
+    }
+    if (score > bestScore) {
+      bestDomain = domain
+      bestScore = score
+    }
   }
-  return best.domain
+  return bestDomain
+}
+
+export type EvidenceIndex = Map<string, Set<string>>
+
+export function buildEvidenceIndex(evidence: Evidence[]): EvidenceIndex {
+  return new Map(evidence.map((entry) => [entry.id, new Set(termsOf(searchableText(entry)))]))
 }
 
 export function answerQuestionnaire(input: string, evidence: Evidence[]): Answer[] {
-  return parseQuestionnaire(input).map((item) => answerItem(item, evidence))
+  const index = buildEvidenceIndex(evidence)
+  return parseQuestionnaire(input).map((item) => answerItem(item, evidence, index))
 }
 
-export function answerItem(item: QuestionnaireItem, evidence: Evidence[]): Answer {
-  const terms = importantTerms(item.question)
+export function answerItem(item: QuestionnaireItem, evidence: Evidence[], index = buildEvidenceIndex(evidence)): Answer {
+  const { stems: terms, display } = questionTerms(item.question)
   const ranked = evidence
-    .map((ev) => {
-      const haystack = `${ev.title} ${ev.category} ${ev.body}`.toLowerCase()
-      const termHits = terms.filter((term) => haystack.includes(term)).length
-      const domainBoost = ev.category === item.domain ? 3 : 0
-      return { ev, score: termHits + domainBoost }
+    .map((entry) => {
+      const entryTerms = index.get(entry.id) ?? new Set(termsOf(searchableText(entry)))
+      const matched = terms.filter((term) => entryTerms.has(term))
+      const domainMatch = entry.category === item.domain
+      return { entry, matched, domainMatch, score: matched.length + (domainMatch ? DOMAIN_BOOST : 0) }
     })
-    .filter((entry) => entry.score > 0)
+    .filter((candidate) => candidate.domainMatch || candidate.matched.length >= MIN_OFF_DOMAIN_MATCHES)
     .sort((a, b) => b.score - a.score)
+    .slice(0, MAX_CITATIONS)
 
-  const citations = ranked.slice(0, 3).map((entry) => entry.ev)
-  const confidence = Math.min(98, Math.round((ranked[0]?.score ?? 0) * 18 + citations.length * 8))
-  const missing = citations.length === 0 ? [`Add approved evidence for ${item.domain}`] : []
-  if (item.domain === 'Vendor Risk' && !citations.some((ev) => ev.category === 'Vendor Risk')) {
-    missing.push('Attach current subprocessor list and vendor review cadence')
+  const citations = ranked.map((candidate) => candidate.entry)
+  const supported = new Set(ranked.flatMap((candidate) => candidate.matched))
+  // Reported as the reviewer typed them; stems exist for matching, not for reading.
+  const unsupported = terms.filter((term) => !supported.has(term)).map((term) => display.get(term) ?? term)
+  const coverage = terms.length === 0 ? 0 : Math.round((supported.size / terms.length) * 100)
+
+  const missing: string[] = []
+  if (citations.length === 0) {
+    missing.push(`Add approved evidence for ${item.domain}`)
+  } else if (!ranked.some((candidate) => candidate.domainMatch)) {
+    missing.push(`Attach approved ${item.domain} evidence — cited records come from other control areas`)
   }
 
-  const status: Answer['status'] = missing.length > 0 ? 'blocked' : confidence >= 70 ? 'ready' : 'review'
-  const citationLine = citations.length
-    ? citations.map((ev) => `${ev.title} (${ev.source}, reviewed ${ev.reviewedAt})`).join('; ')
-    : 'No approved evidence attached.'
+  const status: Answer['status'] = missing.length > 0 ? 'blocked' : coverage >= READY_COVERAGE ? 'ready' : 'review'
 
   return {
     id: item.id,
     question: item.question,
     domain: item.domain,
-    confidence,
+    coverage,
     status,
     citations,
     missing,
-    answer:
-      citations.length > 0
-        ? `Yes. Based on approved ${item.domain.toLowerCase()} evidence, we maintain documented controls covering this requirement. Evidence: ${citationLine}.`
-        : `This question needs review before sending. TrustDesk could not find approved evidence for ${item.domain.toLowerCase()} in the current library.`,
+    unsupported,
+    answer: draftAnswer(item, citations, unsupported),
   }
 }
 
 export function buildExecutivePacket(answers: Answer[]) {
-  const ready = answers.filter((a) => a.status === 'ready').length
-  const review = answers.filter((a) => a.status === 'review').length
-  const blocked = answers.filter((a) => a.status === 'blocked').length
-  const avgConfidence = answers.length ? Math.round(answers.reduce((sum, a) => sum + a.confidence, 0) / answers.length) : 0
-  const domains = Array.from(new Set(answers.map((a) => a.domain)))
-  return { ready, review, blocked, avgConfidence, domains }
+  const ready = answers.filter((answer) => answer.status === 'ready').length
+  const review = answers.filter((answer) => answer.status === 'review').length
+  const blocked = answers.filter((answer) => answer.status === 'blocked').length
+  const avgCoverage = answers.length
+    ? Math.round(answers.reduce((sum, answer) => sum + answer.coverage, 0) / answers.length)
+    : 0
+  const domains = Array.from(new Set(answers.map((answer) => answer.domain)))
+  return { ready, review, blocked, avgCoverage, domains }
 }
 
 export function exportMarkdown(answers: Answer[]): string {
   const packet = buildExecutivePacket(answers)
-  return `# TrustDesk AI Response Packet\n\nReady: ${packet.ready}\nReview: ${packet.review}\nBlocked: ${packet.blocked}\nAverage confidence: ${packet.avgConfidence}%\nDomains: ${packet.domains.join(', ')}\n\n${answers
-    .map(
-      (a) =>
-        `## ${a.question}\nDomain: ${a.domain}\nStatus: ${a.status}\nConfidence: ${a.confidence}%\n\n${a.answer}\n\nCitations:\n${a.citations.map((c) => `- ${c.id}: ${c.title} — ${c.source}`).join('\n') || '- Missing'}\n${a.missing.length ? `\nMissing evidence:\n${a.missing.map((m) => `- ${m}`).join('\n')}\n` : ''}`,
-    )
-    .join('\n')}`
+  const header = [
+    '# TrustDesk AI Response Packet',
+    '',
+    'Every answer below is drafted from approved evidence and needs human sign-off before it reaches a buyer.',
+    '',
+    `Ready for sign-off: ${packet.ready}`,
+    `Needs research: ${packet.review}`,
+    `Blocked: ${packet.blocked}`,
+    `Average evidence coverage: ${packet.avgCoverage}%`,
+    `Domains: ${packet.domains.join(', ')}`,
+  ].join('\n')
+
+  const body = answers
+    .map((answer) => {
+      const sections = [
+        `## ${answer.question}`,
+        `Domain: ${answer.domain}`,
+        `Status: ${answer.status}`,
+        `Evidence coverage: ${answer.coverage}%`,
+        '',
+        answer.answer,
+        '',
+        'Citations:',
+        answer.citations.map((citation) => `- ${citation.id}: ${citation.title} — ${citation.source}`).join('\n') || '- Missing',
+      ]
+      if (answer.unsupported.length) {
+        sections.push('', 'Not addressed by cited evidence:', answer.unsupported.map((term) => `- ${term}`).join('\n'))
+      }
+      if (answer.missing.length) {
+        sections.push('', 'Missing evidence:', answer.missing.map((gap) => `- ${gap}`).join('\n'))
+      }
+      return sections.join('\n')
+    })
+    .join('\n\n')
+
+  return `${header}\n\n${body}\n`
 }
 
-function importantTerms(question: string): string[] {
-  const stop = new Set(['the', 'and', 'are', 'you', 'your', 'with', 'for', 'how', 'what', 'does', 'have', 'that', 'this', 'from', 'into', 'use'])
-  return question
+export function importantTerms(question: string): string[] {
+  return questionTerms(question).stems
+}
+
+type QuestionTerms = {
+  /** Stemmed terms used for matching. */
+  stems: string[]
+  /** Stem -> the word the reviewer actually wrote, for anything shown in the UI. */
+  display: Map<string, string>
+}
+
+function questionTerms(question: string): QuestionTerms {
+  const display = new Map<string, string>()
+  const stems: string[] = []
+  for (const word of tokenize(question)) {
+    if (word.length < MIN_TERM_LENGTH) continue
+    const term = stem(word)
+    if (stopWords.has(term) || display.has(term)) continue
+    display.set(term, word)
+    stems.push(term)
+  }
+  return { stems, display }
+}
+
+const bulletPrefix = /^\s*(?:[-*•‣·]|\(?\d+[.)])\s+/
+
+/**
+ * Splits a line only after a question mark, so a mid-sentence " - " no longer cuts a question in
+ * half. Each fragment keeps its own trailing "?".
+ */
+function splitLineIntoQuestions(line: string): string[] {
+  return (line.match(/[^?]+\??/g) ?? []).map((fragment) => fragment.trim()).filter(Boolean)
+}
+
+/** Appends "?" only when the text has no terminal punctuation, so imperatives keep their period. */
+function normalizeQuestion(fragment: string): string {
+  const text = fragment.replace(bulletPrefix, '').trim()
+  if (!text) return ''
+  return /[?.!:]$/.test(text) ? text : `${text}?`
+}
+
+/**
+ * Quotes the approved evidence instead of asserting a conclusion. Term overlap is not entailment,
+ * so the drafter must never manufacture a "Yes" the evidence does not actually support.
+ */
+function draftAnswer(item: QuestionnaireItem, citations: Evidence[], unsupported: string[]): string {
+  const domain = item.domain.toLowerCase()
+  const primary = citations[0]
+  if (!primary) {
+    return `No approved ${domain} evidence matches this question. TrustDesk does not draft answers it cannot cite — attach approved evidence, then regenerate.`
+  }
+
+  const supporting = citations
+    .slice(1)
+    .map((citation) => `${citation.title} (${citation.source})`)
+    .join('; ')
+
+  return [
+    `Drafted from approved ${domain} evidence — confirm accuracy before sending.`,
+    `${primary.title} (${primary.source}, reviewed ${primary.reviewedAt}) states: "${excerpt(primary.body)}"`,
+    supporting ? `Supporting evidence: ${supporting}.` : '',
+    unsupported.length
+      ? `Reviewer check: the cited evidence does not address ${formatList(unsupported)}. Confirm or amend before this goes to the buyer.`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+function excerpt(body: string): string {
+  const text = body.trim()
+  if (text.length <= EXCERPT_LENGTH) return text
+  const cut = text.slice(0, EXCERPT_LENGTH)
+  const lastSpace = cut.lastIndexOf(' ')
+  return `${(lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`
+}
+
+function formatList(values: string[]): string {
+  if (values.length <= 1) return values.join('')
+  return `${values.slice(0, -1).join(', ')} and ${values[values.length - 1]}`
+}
+
+function searchableText(entry: Evidence): string {
+  return `${entry.title} ${entry.category} ${entry.body}`
+}
+
+function termsOf(text: string): string[] {
+  return tokenize(text)
+    .filter((word) => word.length >= MIN_TERM_LENGTH)
+    .map(stem)
+    .filter((word) => !stopWords.has(word))
+}
+
+function tokenize(text: string): string[] {
+  return text
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
-    .split(/\s+/)
-    .filter((word) => word.length > 2 && !stop.has(word))
+    .split(/[\s-]+/)
+    .filter(Boolean)
+}
+
+// Trailing 'e' is stripped last so "restoration" and "restore" both reduce to "restor".
+const suffixes = ['ations', 'ation', 'ions', 'ion', 'ing', 'ed', 'es', 's', 'e']
+
+/**
+ * Deliberately crude, but applied identically to questions and evidence so both sides agree.
+ * It under-matches rather than over-matches: a miss costs coverage, which pushes an answer toward
+ * "review" — the safe direction for a compliance packet.
+ */
+function stem(word: string): string {
+  let current = word
+  let changed = true
+  while (changed) {
+    changed = false
+    if (current.length - 3 >= MIN_STEM_LENGTH && current.endsWith('ies')) {
+      current = `${current.slice(0, -3)}y`
+      changed = true
+      continue
+    }
+    for (const suffix of suffixes) {
+      if (current.endsWith(suffix) && current.length - suffix.length >= MIN_STEM_LENGTH) {
+        current = current.slice(0, -suffix.length)
+        changed = true
+        break
+      }
+    }
+  }
+  return current
+}
+
+const stopWords = new Set(
+  [
+    'a', 'about', 'all', 'also', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'been', 'being', 'below', 'both', 'but',
+    'by', 'can', 'confirm', 'could', 'describe', 'detail', 'did', 'do', 'does', 'done', 'each', 'explain', 'for',
+    'from', 'had', 'has', 'have', 'here', 'how', 'if', 'in', 'include', 'indicate', 'into', 'is', 'it', 'its', 'list',
+    'may', 'might', 'more', 'most', 'must', 'of', 'on', 'or', 'other', 'our', 'outline', 'per', 'please', 'provide',
+    'shall', 'should', 'so', 'some', 'specify', 'such', 'summarize', 'than', 'that', 'the', 'their', 'them', 'then',
+    'there', 'these', 'they', 'this', 'those', 'to', 'use', 'via', 'was', 'we', 'were', 'what', 'when', 'where',
+    'which', 'who', 'why', 'will', 'with', 'would', 'you', 'your',
+  ].map(stem),
+)
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
