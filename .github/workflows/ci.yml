@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, saas]
   pull_request:
 
 jobs:
@@ -15,5 +15,22 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # No secrets required: the build must not depend on a live database or API keys.
       - run: npm run check
-      - run: npm audit --audit-level=moderate
+      # Production dependencies must be clean. Dev-only advisories are gated separately:
+      # drizzle-kit is a build-time CLI and ships nothing to the runtime bundle.
+      - run: npm audit --omit=dev --audit-level=low
+      - run: npm audit --audit-level=high
+
+  migrations-match-schema:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Fails if someone edits schema.ts without generating a migration.
+      - run: npx drizzle-kit generate
+      - run: git diff --exit-code drizzle/
