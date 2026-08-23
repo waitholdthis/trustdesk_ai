@@ -4,15 +4,25 @@ import { z } from 'zod'
  * Validated lazily rather than at module load: `next build` imports these modules to
  * collect routes, and a build should not require production secrets to be present.
  */
+/**
+ * A blank line in .env (`ANTHROPIC_API_KEY=`) arrives as an empty string, not undefined.
+ * Optional settings must treat the two identically, or copying .env.example and leaving the
+ * optional keys blank — exactly what that file instructs — fails validation.
+ */
+const optional = () => z.preprocess((value) => (value === '' ? undefined : value), z.string().min(1).optional())
+
 const serverSchema = z.object({
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   AUTH_SECRET: z.string().min(16, 'AUTH_SECRET must be at least 16 characters'),
-  ANTHROPIC_API_KEY: z.string().min(1).optional(),
-  STRIPE_SECRET_KEY: z.string().min(1).optional(),
-  STRIPE_WEBHOOK_SECRET: z.string().min(1).optional(),
-  STRIPE_PRICE_PILOT: z.string().min(1).optional(),
-  STRIPE_PRICE_GROWTH: z.string().min(1).optional(),
-  APP_URL: z.string().url().default('http://localhost:3000'),
+  ANTHROPIC_API_KEY: optional(),
+  STRIPE_SECRET_KEY: optional(),
+  STRIPE_WEBHOOK_SECRET: optional(),
+  STRIPE_PRICE_PILOT: optional(),
+  STRIPE_PRICE_GROWTH: optional(),
+  APP_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.string().url().default('http://localhost:3000'),
+  ),
 })
 
 export type ServerEnv = z.infer<typeof serverSchema>

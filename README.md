@@ -56,11 +56,14 @@ evidence attach, register read, audit scope, and approval are each asserted to f
 
 ```bash
 npm install
-cp .env.example .env          # set DATABASE_URL and AUTH_SECRET
-npm run db:migrate            # apply migrations
-npm run db:seed you@company.com   # create an org, owner, and demo workspace
+cp .env.example .env               # set DATABASE_URL; AUTH_SECRET can be any 32-byte secret
+npm run db:check                   # verify the connection before migrating
+npm run db:migrate                 # apply migrations
+npm run db:seed you@company.com    # create an org, owner, and demo workspace
 npm run dev
 ```
+
+Optional keys may be left blank — a blank line is treated as unset.
 
 Sign in at `/sign-in`. Without `RESEND_API_KEY`, the magic link prints to the server console —
 same token flow, different delivery channel. There is no development auth bypass.
@@ -92,7 +95,10 @@ misconfigured deployment returns a 503 naming the missing variable instead of a 
 
 ## Verification performed
 
-- `npm run check` passes: oxlint, strict `tsc`, 79 Vitest tests, `next build`.
+- `npm run check` passes: oxlint, strict `tsc`, 88 Vitest tests, `next build`.
+- **Run end to end against a managed Postgres (Neon, PostgreSQL 18.6):** migrations applied, seed
+  executed, magic-link sign-in completed, evidence attached, answers drafted, approval recorded,
+  and the audit trail verified in the database.
 - Tenancy and route suites run against a real Postgres (PGlite) using the production migrations.
 - Production server booted with **no environment configured**: `/` returned 200 with security
   headers; `/api/workspaces` returned 503 naming `DATABASE_URL` and `AUTH_SECRET`.
@@ -103,8 +109,6 @@ misconfigured deployment returns a 503 naming the missing variable instead of a 
 
 ## Known gaps
 
-- **Not yet exercised against a managed Postgres.** Tests use PGlite, which is real Postgres but
-  in-process; the `postgres-js` driver path has not been run against Neon/RDS.
 - **Stripe is code-complete but unexercised.** Checkout and webhook handling are implemented and
   signature rejection is tested, but no live test-mode transaction has been run.
 - **Claude drafting is tested against a mocked client.** The request shape, citation parsing,

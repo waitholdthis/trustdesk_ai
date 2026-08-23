@@ -2,7 +2,7 @@
  * Creates a first organization, owner, and demo workspace so a fresh database is usable.
  * Idempotent: re-running reuses the existing organization and user.
  *
- *   node --experimental-strip-types scripts/seed.ts you@company.com
+ *   npm run db:seed you@company.com
  */
 import { eq } from 'drizzle-orm'
 import { getDb } from '../lib/db/client'
@@ -13,7 +13,7 @@ import { sampleQuestionnaire, seedEvidence } from '../lib/trustEngine'
 async function main() {
   const email = process.argv[2]
   if (!email) {
-    console.error('Usage: node --experimental-strip-types scripts/seed.ts <owner-email>')
+    console.error('Usage: npm run db:seed <owner-email>')
     process.exit(1)
   }
 

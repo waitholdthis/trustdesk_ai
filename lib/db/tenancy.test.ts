@@ -209,6 +209,57 @@ describe('reviewer sign-off', () => {
     expect(reset.approvedAt).toBeNull()
   })
 
+  it('preserves an approval when a re-draft produces identical text', async () => {
+    const workspace = await createWorkspace(acme, { name: 'Acme review' }, harness.db)
+    const draft = {
+      question: 'Do you enforce MFA?',
+      domain: 'Access Control',
+      body: 'Drafted from evidence.',
+      coverage: 80,
+      status: 'ready' as const,
+      approval: 'draft' as const,
+      source: 'deterministic' as const,
+      citations: [],
+      unsupported: [],
+    }
+    const [first] = await replaceAnswers(acme, workspace.id, [draft], harness.db)
+    await setAnswerApproval(acme, first!.id, 'approved', harness.db)
+
+    // Re-drafting must not silently discard reviewer sign-off.
+    const [again] = await replaceAnswers(acme, workspace.id, [draft], harness.db)
+    expect(again?.approval).toBe('approved')
+    expect(again?.approvedBy).toBe(acme.userId)
+  })
+
+  it('invalidates the approval when the re-drafted text changes', async () => {
+    const workspace = await createWorkspace(acme, { name: 'Acme review' }, harness.db)
+    const draft = {
+      question: 'Do you enforce MFA?',
+      domain: 'Access Control',
+      body: 'Drafted from evidence.',
+      coverage: 80,
+      status: 'ready' as const,
+      approval: 'draft' as const,
+      source: 'deterministic' as const,
+      citations: [],
+      unsupported: [],
+    }
+    const [first] = await replaceAnswers(acme, workspace.id, [draft], harness.db)
+    await setAnswerApproval(acme, first!.id, 'approved', harness.db)
+
+    const [changed] = await replaceAnswers(
+      acme,
+      workspace.id,
+      [{ ...draft, body: 'Different wording after new evidence was attached.' }],
+      harness.db,
+    )
+    expect(changed?.approval).toBe('draft')
+    expect(changed?.approvedBy).toBeNull()
+
+    const audit = await listAudit(acme, 100, harness.db)
+    expect(audit.some((entry) => entry.action === 'answers.approval_invalidated')).toBe(true)
+  })
+
   it('refuses to approve another tenant answer', async () => {
     const workspace = await createWorkspace(acme, { name: 'Acme review' }, harness.db)
     const [answer] = await replaceAnswers(
